@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { locateById, locateAll } from './locate.js';
-import { writeBoardConfig } from './board-yml.js';
+import { readBoardConfig, writeBoardConfig } from './board-yml.js';
 
 function buildFixture(tmp: string) {
   // 实体建在 .kanban/tasks/（新模型：实体统一目录）
@@ -89,5 +89,44 @@ describe('locate', () => {
     const r = locateById(tmp, '0001');
     expect(r).not.toBeNull();
     expect(r!.column).toBe('backlog'); // 孤儿兜底
+  });
+
+  it('locateById 与 locateAll 对同一任务定位结果一致', () => {
+    const all = locateAll(tmp);
+    expect(all.length).toBeGreaterThan(0);
+    for (const t of all) expect(locateById(tmp, t.id)).toEqual(t);
+  });
+
+  it('传入已读出的 config 时不再读盘（归属以传入的为准）', () => {
+    const stale = readBoardConfig(tmp); // 此时 0002 在 backlog
+    // 盘上把 0002 挪到 ready
+    writeBoardConfig(tmp, {
+      'next-id': 4,
+      columns: [
+        { name: 'backlog', display: '待办' },
+        { name: 'ready', display: '允许执行' },
+      ],
+      order: { backlog: ['0001'], ready: ['0003', '0002'] },
+      tasks: {},
+    });
+    expect(locateById(tmp, '0002', stale)!.column).toBe('backlog');
+    expect(locateAll(tmp, stale).find(t => t.id === '0002')!.column).toBe('backlog');
+    expect(locateById(tmp, '0002')!.column).toBe('ready'); // 不传则读盘
+  });
+
+  it('tasks/ 下的普通文件与不符合 <ID>-<名称> 命名的条目被忽略', () => {
+    const tdir = join(tmp, '.kanban', 'tasks');
+    writeFileSync(join(tdir, 'notes.txt'), 'x');
+    writeFileSync(join(tdir, '0004-我是文件不是目录'), 'x');
+    mkdirSync(join(tdir, 'misc'));
+    expect(locateAll(tmp)).toHaveLength(3);
+    expect(locateById(tmp, '0004')).toBeNull();
+  });
+
+  it('缺 main.md 的实体照常定位：名称回退为目录名段', () => {
+    rmSync(join(tmp, '.kanban', 'tasks', '0003-任务C', 'main.md'));
+    const r = locateById(tmp, '0003')!;
+    expect(r.name).toBe('任务C');
+    expect(locateAll(tmp).find(t => t.id === '0003')!.name).toBe('任务C');
   });
 });

@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'fs';
+import { mkdtempSync, rmSync, mkdirSync, existsSync, readFileSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { initBoard } from './init-board.js';
+import { defaultBoardConfig, writeBoardConfig } from './board-yml.js';
 import { createTask, getTask, listTasks, deleteTask, updateTaskMeta, collectPeople } from './task-crud.js';
 import { moveTask } from './move.js';
 
@@ -115,5 +116,75 @@ describe('task-crud', () => {
     await updateTaskMeta(tmp, t1.id, { people: ['张三'] });
     await deleteTask(tmp, t1.id);
     expect(collectPeople(tmp)).toEqual([]);
+  });
+
+  it('listTasks 的每个条目与 getTask(id) 深度相等（不重复定位）', async () => {
+    const t1 = await createTask(tmp, '甲');
+    const t2 = await createTask(tmp, '乙');
+    await updateTaskMeta(tmp, t2.id, { due: '2026-09-20', people: ['张三'], type: '开发' });
+    writeFileSync(join(t1.path, 'main.md'), '# 甲\n\n## 描述\nd\n\n## 提示词\np\n\n## 子任务\n- [ ] 01 a\n- [x] 02 b\n');
+    writeFileSync(join(t2.path, 'todo.md'), '# 延后事项\n\n- [ ] 01 稍后做\n- [x] 02 已做\n');
+    await moveTask(tmp, t2.id, 'ready');
+
+    const all = listTasks(tmp);
+    // 排序只在栏内有意义（order 下标），跨栏先后取决于目录枚举顺序，故这里只比集合
+    expect(all.map(t => t.id).sort()).toEqual(['0001', '0002']);
+    for (const t of all) expect(t).toEqual(getTask(tmp, t.id));
+    expect(all.find(t => t.id === '0002')!.todos.map(t => t.done)).toEqual([false, true]);
+    expect(all.find(t => t.id === '0001')!.progress).toEqual([1, 2]);
+  });
+
+  it('缺 main.md 的任务照常列出：main 为 null、进度 [0,0]、名称取目录名', async () => {
+    const t = await createTask(tmp, '只有笔记');
+    rmSync(join(t.path, 'main.md'));
+    writeFileSync(join(t.path, 'notes.md'), '# 笔记\n');
+    const all = listTasks(tmp);
+    expect(all).toHaveLength(1);
+    expect(all[0].main).toBeNull();
+    expect(all[0].progress).toEqual([0, 0]);
+    expect(all[0].name).toBe('只有笔记');
+    expect(all[0].mtime).toBeUndefined();
+    expect(all[0]).toEqual(getTask(tmp, '0001'));
+  });
+
+  it('同 ID 多目录时 listTasks 每个 id 只列一条，且与 getTask 定位到的是同一个', async () => {
+    await createTask(tmp, '原任务');
+    // 模拟并发建任务留下的重复 ID 目录（无 main.md，只有笔记）
+    const dup = join(tmp, '.kanban', 'tasks', '0001-重复目录');
+    mkdirSync(dup);
+    writeFileSync(join(dup, 'notes.md'), '# 笔记\n');
+
+    const all = listTasks(tmp);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toEqual(getTask(tmp, '0001'));
+  });
+
+  it('500 任务的看板 listTasks 不随任务数平方变慢（回归守卫）', () => {
+    const N = 500;
+    const ids: string[] = [];
+    for (let i = 1; i <= N; i++) {
+      const id = String(i).padStart(4, '0');
+      ids.push(id);
+      const dir = join(tmp, '.kanban', 'tasks', `${id}-任务${i}`);
+      mkdirSync(dir);
+      writeFileSync(join(dir, 'main.md'), `# 任务${i}\n\n## 描述\n\n## 提示词\n\n## 子任务\n- [ ] 01 a\n- [x] 02 b\n`);
+      if (i % 6 === 0) writeFileSync(join(dir, 'todo.md'), '# 延后事项\n\n- [ ] 01 稍后\n');
+    }
+    const dft = defaultBoardConfig();
+    writeBoardConfig(tmp, {
+      'next-id': N + 1,
+      columns: dft.columns,
+      order: { backlog: [], ready: [], doing: [], done: ids },
+      tasks: {},
+    });
+
+    const t0 = performance.now();
+    const all = listTasks(tmp);
+    const ms = performance.now() - t0;
+    expect(all).toHaveLength(N);
+    expect(all[0].id).toBe('0001');
+    expect(all[N - 1].id).toBe(String(N).padStart(4, '0'));
+    // 旧实现（每个任务重新扫一遍全部任务）在这个规模约 15 秒，新实现约 30ms；上界留足余量防机器负载抖动
+    expect(ms).toBeLessThan(3000);
   });
 });

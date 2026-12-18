@@ -5,6 +5,7 @@ import { taskEntityPath } from './paths.js';
 import { readBoardConfig, writeBoardConfig } from './board-yml.js';
 import { allocateId, buildDirName, sanitizeName } from './task-id.js';
 import { locateById, locateAll } from './locate.js';
+import type { LocatedTask } from './locate.js';
 import { parseMainMd, serializeMainMd } from './main-md.js';
 import { parseTodoMd } from './todo-md.js';
 import { computeProgress } from './progress.js';
@@ -43,9 +44,17 @@ export async function createTask(projectRoot: string, name: string, column = 'ba
 }
 
 export function getTask(projectRoot: string, id: string): Task | null {
-  const loc = locateById(projectRoot, id);
+  const config = readBoardConfig(projectRoot);
+  const loc = locateById(projectRoot, id, config);
   if (!loc) return null;
-  const meta = readBoardConfig(projectRoot).tasks?.[id];
+  return buildTask(loc, config.tasks?.[id]);
+}
+
+/**
+ * 由已定位的任务实体组装 Task：读它的 main.md（含 mtime）与 todo.md，拼上元数据。
+ * 不定位、不读 board.yml——listTasks 会逐任务调用，这两件事若放在这里就是 O(N²) 次读盘。
+ */
+function buildTask(loc: LocatedTask, meta: TaskMeta | undefined): Task {
   const mainPath = join(loc.path, 'main.md');
   let main = null;
   let mtime: number | undefined;
@@ -119,8 +128,18 @@ export function collectPeople(projectRoot: string): string[] {
 }
 
 export function listTasks(projectRoot: string): Task[] {
+  // board.yml 只读一次、只解析一次：定位排序与元数据共用这份 config。
+  // 每个任务直接由定位结果组装，不再各自 getTask（那会为每个任务重新扫一遍全部任务）。
   const config = readBoardConfig(projectRoot);
-  const all = locateAll(projectRoot);
+  // 同 ID 多目录（异常数据，zh_code_v2 实测存在）时每个 id 只列 readdir 靠前的那条，
+  // 与 getTask / locateById 定位到的是同一个——卡片 id 才与详情一一对应。
+  // 旧实现给每个目录都返回靠前那条任务，同一任务出两张卡（key 还重复）。
+  const seen = new Set<string>();
+  const all = locateAll(projectRoot, config).filter(loc => {
+    if (seen.has(loc.id)) return false;
+    seen.add(loc.id);
+    return true;
+  });
   // 按 board.yml 的 order 排序：order 里靠前的在前，未列出的按 dirName 字母序补末尾
   return all.sort((a, b) => {
     const oa = config.order[a.column]?.indexOf(a.id) ?? -1;
@@ -129,7 +148,7 @@ export function listTasks(projectRoot: string): Task[] {
     if (oa !== -1) return -1;
     if (ob !== -1) return 1;
     return a.dirName.localeCompare(b.dirName);
-  }).map(loc => getTask(projectRoot, loc.id)!).filter(Boolean);
+  }).map(loc => buildTask(loc, config.tasks?.[loc.id]));
 }
 
 export async function deleteTask(projectRoot: string, id: string): Promise<void> {
